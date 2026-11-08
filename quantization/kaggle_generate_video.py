@@ -440,6 +440,8 @@ class WanVideoWorker:
         encoder = self.model.text_encoder
         if encoder.model is None:
             self._restore_t5_after_expert_swap()
+            # Restoration replaces the wrapper; the old local object has no model.
+            encoder = self.model.text_encoder
         started = time.perf_counter()
         negative_contexts = {}
         for key, prompt, negative in pending:
