@@ -19,6 +19,32 @@ from kaggle_generate_video import (
 
 
 class KaggleRunnerTests(unittest.TestCase):
+    def test_low_only_disk_hit_bypasses_download_and_conversion(self):
+        import torch
+        worker = WanVideoWorker.__new__(WanVideoWorker)
+        worker.args = build_parser().parse_args(["--expert-disk-cache-policy", "low_only",
+                                                "--expert-cache-dir", "cache"])
+        name = "low_noise_model"
+        worker._expert_keys = {name: "key"}
+        worker._expert_active_keys = {}
+        worker._expert_weight_ids = {}
+        worker._current_metrics = {"expert_loads": []}
+        worker._expert_cache = mock.Mock()
+        worker._expert_cache.take_cpu.return_value = None
+        cached = torch.nn.Linear(2, 2)
+        worker._expert_cache.load_disk.return_value = cached
+        model = argparse.Namespace(_wan_worker=worker, high_noise_model=None, low_noise_model=None,
+                                   device=torch.device("cuda:0"))
+        with mock.patch.object(kaggle_generate_video, "download", side_effect=AssertionError), \
+             mock.patch("kaggle_single_expert.load_fp8_scaled_wan_checkpoint", side_effect=AssertionError), \
+             mock.patch("kaggle_single_expert.dispatch_wan_model_across_gpus", return_value=(cached, {})), \
+             mock.patch.object(torch.cuda, "synchronize"):
+            self.assertIs(worker._prepare_expert.__func__(model, torch.tensor(0), 1, False), cached)
+        worker._expert_cache.load_disk.assert_called_once_with("key")
+        record = worker._current_metrics["expert_loads"][0]
+        self.assertEqual(record["cache_status"], "disk_hit")
+        self.assertEqual(record["checkpoint_conversion_wall_seconds"], 0)
+
     def test_module_parses_without_cuda(self):
         source = Path(__file__).with_name("kaggle_generate_video.py").read_text()
         ast.parse(source)

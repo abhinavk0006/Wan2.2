@@ -127,6 +127,19 @@ def _dequantize_fp8_tensor(tensor: torch.Tensor, scale: torch.Tensor | None) -> 
     return tensor.float()
 
 
+def _quantize_linear_weight(weight: torch.Tensor, mode: str):
+    """Quantize an FP32 matrix without modifying checkpoint-backed storage."""
+    if mode == "per_channel":
+        maximum = weight.abs().amax(dim=1, keepdim=True)
+        scale = torch.where(maximum > 0, maximum / 127.0, torch.ones_like(maximum))
+        return torch.round(weight / scale).clamp(-127, 127).to(torch.int8), scale
+    low, high = torch.aminmax(weight)
+    maximum = torch.maximum(low.abs(), high.abs())
+    scale = torch.where(maximum > 0, maximum / 127.0, torch.ones_like(maximum))
+    scratch = weight / scale
+    return scratch.round_().clamp_(-127, 127).to(torch.int8), scale
+
+
 def load_fp8_scaled_wan_checkpoint(
     checkpoint_file: Path,
     lora_file: Path | None = None,
@@ -271,6 +284,8 @@ def load_fp8_scaled_wan_checkpoint(
                 expected_targets=set(linear_dimensions),
             )
 
+        int8_pack_seconds = 0.0
+        lora_merge_seconds = 0.0
         params_loaded = 0
         fp8_scaled_weights = 0
         lora_targets_merged = 0
@@ -299,18 +314,20 @@ def load_fp8_scaled_wan_checkpoint(
                     )
                 lora_plan = lora_plans.get(name)
                 if lora_plan is not None:
+                    merge_started = time.perf_counter()
                     weight = merge_lora_weight(
                         weight,
                         adapter.get_tensor(lora_plan.down_key),
                         adapter.get_tensor(lora_plan.up_key),
                         adapter.get_tensor(lora_plan.alpha_key),
                     )
+                    lora_merge_seconds += time.perf_counter() - merge_started
                     lora_targets_merged += 1
                 quantized = None
                 if isinstance(module, Int8Linear):
-                    maximum = weight.abs().amax(dim=1, keepdim=True) if quantization == "per_channel" else weight.abs().max()
-                    quant_scale = torch.where(maximum > 0, maximum / 127.0, torch.ones_like(maximum))
-                    quantized = torch.round(weight / quant_scale).clamp(-127, 127).to(torch.int8)
+                    pack_started = time.perf_counter()
+                    quantized, quant_scale = _quantize_linear_weight(weight, quantization)
+                    int8_pack_seconds += time.perf_counter() - pack_started
                     set_module_tensor_to_device(module, "weight_int8", tensor_device(name), value=quantized)
                     # Per-channel scales broadcast over the input feature dimension.
                     module.scale = quant_scale.float().to(tensor_device(name))
@@ -379,6 +396,8 @@ def load_fp8_scaled_wan_checkpoint(
 
     model.eval().requires_grad_(False)
     return model, {
+        "int8_pack_seconds": int8_pack_seconds,
+        "lora_merge_seconds": lora_merge_seconds,
         "checkpoint_format": "Comfy Wan FP8-scaled safetensors",
         "checkpoint_file": str(checkpoint_file),
         "model_parameters_loaded": params_loaded,

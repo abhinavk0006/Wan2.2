@@ -225,6 +225,9 @@ def merge_lora_weight(
     delta.mul_(alpha_value * strength / rank)
     if not torch.isfinite(delta).all():
         raise ValueError("LoRA update contains non-finite values")
+    # During checkpoint conversion delta is private and has no autograd history.
+    if not weight32.requires_grad and not delta.requires_grad:
+        return torch.add(weight32, delta, out=delta)
     return weight32 + delta
 
 

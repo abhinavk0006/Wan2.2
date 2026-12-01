@@ -122,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host-reserve-gib", type=float, default=3)
     parser.add_argument("--expert-cache-dir", type=Path,
         help="Optional converted-expert disk cache. Two experts need about 27 GiB plus source download space.")
+    parser.add_argument("--expert-disk-cache-policy", choices=["both", "low_only"], default="both",
+        help="Use low_only to reserve converted disk space for the low-noise expert while the high expert uses the bounded RAM cache.")
     parser.add_argument("--expert-cache-max-gib", type=float, default=32)
     parser.add_argument("--prompt-cache-dir", type=Path, default=MODELS_DIR / "prompt_cache")
     parser.add_argument("--vae-stream-to-cpu", action="store_true",
@@ -483,7 +485,7 @@ class WanVideoWorker:
             value = getattr(args, name, 0)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f'{name} must be finite and nonnegative')
-        if args.expert_source_dir:
+        if getattr(args, "expert_source_dir", None):
             for filename in EXPERT_FILES.values():
                 if not (args.expert_source_dir / filename).is_file():
                     raise FileNotFoundError(f"Mounted expert is missing: {args.expert_source_dir / filename}")
@@ -518,14 +520,22 @@ class WanVideoWorker:
                 gc.collect()
                 torch.cuda.empty_cache()
             cache_status = "miss"
+            conversion_seconds = 0.0
             key = worker._expert_keys.get(expert_name)
             details = {}
+            use_disk = args.expert_cache_dir is not None and (
+                args.expert_disk_cache_policy == "both" or expert_name == "low_noise_model")
+            disk_read_seconds = disk_write_seconds = source_seconds = 0.0
+            disk_checked = False
             if key:
                 expert = worker._expert_cache.take_cpu(key)
                 if expert is not None:
                     cache_status = "cpu_hit"
-                else:
+                elif use_disk:
+                    disk_started = time.perf_counter()
                     expert = worker._expert_cache.load_disk(key)
+                    disk_read_seconds += time.perf_counter() - disk_started
+                    disk_checked = True
                     if expert is not None:
                         cache_status = "disk_hit"
             mounted_checkpoint = args.expert_source_dir / EXPERT_FILES[expert_name] if args.expert_source_dir else None
@@ -534,12 +544,14 @@ class WanVideoWorker:
             checkpoint = None
             adapter = None
             try:
+                source_started = time.perf_counter()
                 if expert is None:
                     checkpoint = mounted_checkpoint or download(HF_COMFY_REPO, COMFY_PREFIX + EXPERT_FILES[expert_name], MODELS_DIR)
                 if expert is None and args.lightning:
                     adapter = download(HF_LIGHTNING_REPO,
                                        f"{LIGHTNING_ADAPTER_DIR}/{expert_name}.safetensors",
                                        MODELS_DIR / "lightning")
+                source_seconds = time.perf_counter() - source_started if expert is None else 0.0
                 from kaggle_single_expert import load_fp8_scaled_wan_checkpoint, dispatch_wan_model_across_gpus
                 if expert is None:
                     from runtime_cache import digest, file_identity
@@ -551,7 +563,10 @@ class WanVideoWorker:
                             'quantization': args.quantization, 'keep_fp16': args.keep_fp16,
                             'implementation': worker._conversion_identity})
                         worker._expert_keys[expert_name] = key
-                    expert = worker._expert_cache.load_disk(key)
+                    if use_disk and not disk_checked:
+                        disk_started = time.perf_counter()
+                        expert = worker._expert_cache.load_disk(key)
+                        disk_read_seconds += time.perf_counter() - disk_started
                     if expert is not None:
                         cache_status = "disk_hit"
                     else:
@@ -567,14 +582,17 @@ class WanVideoWorker:
                             max_memory_gib=args.max_memory_gib,
                             max_memory_gib_by_device={i: budget for i,budget in ((0,args.gpu0_memory_gib),(1,args.gpu1_memory_gib)) if budget is not None},
                             placement=args.placement)
-                        logging.info("%s conversion completed in %.1fs", expert_name,
-                                     time.perf_counter() - conversion_started)
+                        conversion_seconds = time.perf_counter() - conversion_started
+                        logging.info("%s conversion completed in %.1fs", expert_name, conversion_seconds)
                         if mounted_checkpoint is None:
                             checkpoint.unlink(missing_ok=True)
-                        try:
-                            worker._expert_cache.save_disk(key, expert, details['model_config'])
-                        except (OSError, RuntimeError):
-                            logging.warning('Expert disk cache write failed; continuing uncached', exc_info=True)
+                        if use_disk:
+                            disk_started = time.perf_counter()
+                            try:
+                                worker._expert_cache.save_disk(key, expert, details['model_config'])
+                            except (OSError, RuntimeError):
+                                logging.warning('Expert disk cache write failed; continuing uncached', exc_info=True)
+                            disk_write_seconds = time.perf_counter() - disk_started
                 worker._expert_active_keys[expert_name] = key
                 logging.info('Expert cache %s: %s', expert_name, cache_status)
                 gpu_ids = [self.device.index] + [i for i in range(torch.cuda.device_count())
@@ -606,6 +624,12 @@ class WanVideoWorker:
                 worker._current_metrics["expert_loads"].append({"expert": expert_name,
                     "wall_seconds": time.perf_counter() - expert_started,
                     "cache_status": cache_status,
+                    "source_acquisition_seconds": source_seconds,
+                    "disk_read_seconds": disk_read_seconds,
+                    "disk_write_seconds": disk_write_seconds,
+                    "checkpoint_conversion_wall_seconds": conversion_seconds,
+                    "int8_pack_seconds": details.get("int8_pack_seconds", 0.0),
+                    "lora_merge_seconds": details.get("lora_merge_seconds", 0.0),
                     "includes": "source acquisition, cache lookup/write, LoRA merge, quantization and dispatch"})
         return getattr(self, expert_name)
 
