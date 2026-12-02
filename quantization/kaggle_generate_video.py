@@ -523,6 +523,14 @@ class WanVideoWorker:
             conversion_seconds = 0.0
             key = worker._expert_keys.get(expert_name)
             details = {}
+            gpu_ids = [self.device.index] + [i for i in range(torch.cuda.device_count())
+                                             if i != self.device.index]
+            placement_options = {
+                'max_memory_gib': args.max_memory_gib,
+                'max_memory_gib_by_device': {i: budget for i, budget in
+                    ((0, args.gpu0_memory_gib), (1, args.gpu1_memory_gib)) if budget is not None},
+                'placement': args.placement,
+            }
             use_disk = args.expert_cache_dir is not None and (
                 args.expert_disk_cache_policy == "both" or expert_name == "low_noise_model")
             disk_read_seconds = disk_write_seconds = source_seconds = 0.0
@@ -533,7 +541,9 @@ class WanVideoWorker:
                     cache_status = "cpu_hit"
                 elif use_disk:
                     disk_started = time.perf_counter()
-                    expert = worker._expert_cache.load_disk(key)
+                    cached = worker._expert_cache.load_disk(key, gpu_ids=gpu_ids, **placement_options)
+                    if cached is not None:
+                        expert, details['streamed_device_map'] = cached
                     disk_read_seconds += time.perf_counter() - disk_started
                     disk_checked = True
                     if expert is not None:
@@ -565,7 +575,9 @@ class WanVideoWorker:
                         worker._expert_keys[expert_name] = key
                     if use_disk and not disk_checked:
                         disk_started = time.perf_counter()
-                        expert = worker._expert_cache.load_disk(key)
+                        cached = worker._expert_cache.load_disk(key, gpu_ids=gpu_ids, **placement_options)
+                        if cached is not None:
+                            expert, details['streamed_device_map'] = cached
                         disk_read_seconds += time.perf_counter() - disk_started
                     if expert is not None:
                         cache_status = "disk_hit"
@@ -578,10 +590,8 @@ class WanVideoWorker:
                         conversion_started = time.perf_counter()
                         expert, details = load_fp8_scaled_wan_checkpoint(checkpoint, lora_file=adapter,
                             quantization=args.quantization, keep_fp16=args.keep_fp16,
-                            gpu_ids=([self.device.index]+[i for i in range(torch.cuda.device_count()) if i!=self.device.index]) if args.stream_expert_to_gpu else None,
-                            max_memory_gib=args.max_memory_gib,
-                            max_memory_gib_by_device={i: budget for i,budget in ((0,args.gpu0_memory_gib),(1,args.gpu1_memory_gib)) if budget is not None},
-                            placement=args.placement)
+                            gpu_ids=gpu_ids if args.stream_expert_to_gpu else None,
+                            **placement_options)
                         conversion_seconds = time.perf_counter() - conversion_started
                         logging.info("%s conversion completed in %.1fs", expert_name, conversion_seconds)
                         if mounted_checkpoint is None:
@@ -595,15 +605,9 @@ class WanVideoWorker:
                             disk_write_seconds = time.perf_counter() - disk_started
                 worker._expert_active_keys[expert_name] = key
                 logging.info('Expert cache %s: %s', expert_name, cache_status)
-                gpu_ids = [self.device.index] + [i for i in range(torch.cuda.device_count())
-                                                  if i != self.device.index]
                 expert, device_map = dispatch_wan_model_across_gpus(
-                    expert, gpu_ids, max_memory_gib=args.max_memory_gib,
-                    placement=args.placement,
-                    device_map_override=details.get('streamed_device_map'),
-                    max_memory_gib_by_device={i: budget for i, budget in
-                                              ((0, args.gpu0_memory_gib), (1, args.gpu1_memory_gib))
-                                              if budget is not None})
+                    expert, gpu_ids, device_map_override=details.get('streamed_device_map'),
+                    **placement_options)
                 logging.info("%s dispatch completed", expert_name)
                 from precision_calibration import install_capture
                 install_capture(expert, args.capture_linear_inputs, expert_name,

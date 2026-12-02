@@ -32,15 +32,18 @@ class KaggleRunnerTests(unittest.TestCase):
         worker._expert_cache = mock.Mock()
         worker._expert_cache.take_cpu.return_value = None
         cached = torch.nn.Linear(2, 2)
-        worker._expert_cache.load_disk.return_value = cached
+        device_map = {'blocks.0': 0, 'blocks.1': 1}
+        worker._expert_cache.load_disk.return_value = cached, device_map
         model = argparse.Namespace(_wan_worker=worker, high_noise_model=None, low_noise_model=None,
                                    device=torch.device("cuda:0"))
         with mock.patch.object(kaggle_generate_video, "download", side_effect=AssertionError), \
              mock.patch("kaggle_single_expert.load_fp8_scaled_wan_checkpoint", side_effect=AssertionError), \
-             mock.patch("kaggle_single_expert.dispatch_wan_model_across_gpus", return_value=(cached, {})), \
-             mock.patch.object(torch.cuda, "synchronize"):
+             mock.patch("kaggle_single_expert.dispatch_wan_model_across_gpus", return_value=(cached, device_map)) as dispatch, \
+             mock.patch.object(torch.cuda, "synchronize"), mock.patch.object(torch.cuda, "device_count", return_value=2):
             self.assertIs(worker._prepare_expert.__func__(model, torch.tensor(0), 1, False), cached)
-        worker._expert_cache.load_disk.assert_called_once_with("key")
+        worker._expert_cache.load_disk.assert_called_once_with(
+            "key", gpu_ids=[0, 1], max_memory_gib=8.0, max_memory_gib_by_device={}, placement="balanced")
+        self.assertEqual(dispatch.call_args.kwargs["device_map_override"], device_map)
         record = worker._current_metrics["expert_loads"][0]
         self.assertEqual(record["cache_status"], "disk_hit")
         self.assertEqual(record["checkpoint_conversion_wall_seconds"], 0)

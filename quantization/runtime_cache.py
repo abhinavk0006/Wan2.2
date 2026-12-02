@@ -99,7 +99,8 @@ class ExpertCache:
             import gc
             gc.collect()
 
-    def load_disk(self, key):
+    def load_disk(self, key, *, gpu_ids, max_memory_gib, max_memory_gib_by_device, placement):
+        """Restore a verified cache directly to the worker's planned GPU devices."""
         if not self.directory:
             return None
         folder = self.directory / key
@@ -115,21 +116,20 @@ class ExpertCache:
             manifest = json.loads(manifest_path.read_text())
             if manifest['version'] != CACHE_VERSION or manifest['key'] != key:
                 return None
-            if available_ram() < manifest['storage_bytes'] + self.reserve:
-                self.cpu.clear()
-                import gc
-                gc.collect()
-                if available_ram() < manifest['storage_bytes'] + self.reserve:
-                    logging.warning('Disk expert cache skipped: insufficient host RAM')
-                    return None
+            from kaggle_single_expert import dispatch_wan_model_across_gpus
             with init_empty_weights():
                 model = WanModel(**manifest['model_config']).to(dtype=torch.float16)
                 for name, spec in manifest['int8'].items():
                     parent_name, _, child = name.rpartition('.')
                     parent = model.get_submodule(parent_name) if parent_name else model
-                    module = Int8Linear(spec['in'], spec['out'], bias=spec['bias'], dtype=torch.float16)
-                    module.scale = torch.empty(spec['scale_shape'], dtype=torch.float32)
-                    setattr(parent, child, module.to('meta'))
+                    with torch.device('meta'):
+                        module = Int8Linear(spec['in'], spec['out'], bias=spec['bias'], dtype=torch.float16)
+                        module.scale = torch.empty(spec['scale_shape'], dtype=torch.float32)
+                    setattr(parent, child, module)
+            _, device_map = dispatch_wan_model_across_gpus(
+                model, gpu_ids, max_memory_gib=max_memory_gib,
+                max_memory_gib_by_device=max_memory_gib_by_device,
+                placement=placement, plan_only=True)
             expected = model.state_dict()
             loaded = set()
             for shard in manifest['shards']:
@@ -144,13 +144,17 @@ class ExpertCache:
                         tensor = handle.get_tensor(name)
                         if name in loaded or name not in expected or tensor.shape != expected[name].shape or tensor.dtype != expected[name].dtype:
                             raise ValueError(f'Invalid cached tensor: {name}')
-                        set_module_tensor_to_device(model, name, 'cpu', value=tensor)
+                        parts = name.split('.', 2)
+                        unit = '.'.join(parts[:2]) if parts[0] == 'blocks' else parts[0]
+                        device = torch.device('cuda', device_map[unit])
+                        set_module_tensor_to_device(model, name, device, value=tensor)
+                        del tensor
                         loaded.add(name)
             if loaded != set(expected):
                 raise ValueError('Incomplete expert cache')
             model.eval().requires_grad_(False)
             os.utime(manifest_path, None)
-            return model
+            return model, device_map
         except Exception:
             logging.exception('Ignoring unusable expert cache %s; converting source instead', folder)
             return None
